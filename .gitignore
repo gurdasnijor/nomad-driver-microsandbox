@@ -1,0 +1,4 @@
+/nomad-driver-microsandbox
+nomad-driver-microsandbox-*
+*.o
+/dist/
