@@ -1,0 +1,51 @@
+name: Build & push nomad-driver-microsandbox
+
+# Builds the cgo plugin binary into an image and pushes it to the zot registry.
+# The microsandbox_host Ansible role pulls this image and extracts the binary
+# into the Nomad plugin_dir — so sandbox hosts need no Go toolchain or repo
+# clone credentials.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+env:
+  REGISTRY: registry.tail8b6bd.ts.net
+  IMAGE: registry.tail8b6bd.ts.net/nomad-driver-microsandbox
+  # Talk to the runner's Docker-in-Docker sidecar (no TLS, internal network).
+  DOCKER_HOST: tcp://docker-in-docker:2375
+
+jobs:
+  build-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install docker CLI
+        # From the Debian mirror (docker.io) — the external download.docker.com
+        # repo intermittently times out from the CI container. We only need the
+        # CLI; it targets the DinD sidecar via DOCKER_HOST.
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends docker.io
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Short SHA
+        id: vars
+        run: echo "sha=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to zot registry
+        run: |
+          echo "${{ secrets.REGISTRY_PASSWORD }}" \
+            | docker login "$REGISTRY" \
+                --username "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
+
+      - name: Build & push
+        run: |
+          docker build \
+            --tag "$IMAGE:latest" \
+            --tag "$IMAGE:${{ steps.vars.outputs.sha }}" \
+            .
+          docker push "$IMAGE:latest"
+          docker push "$IMAGE:${{ steps.vars.outputs.sha }}"
