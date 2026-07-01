@@ -79,6 +79,9 @@ var (
 			hclspec.NewAttr("auto_install", "bool", false),
 			hclspec.NewLiteral("true"),
 		),
+		// Optional registry credentials for pulling private OCI images.
+		"registry_user":     hclspec.NewAttr("registry_user", "string", false),
+		"registry_password": hclspec.NewAttr("registry_password", "string", false),
 	})
 
 	// taskConfigSpec validates a task's `config { ... }` block.
@@ -129,6 +132,11 @@ type Config struct {
 	DefaultCPUs     int    `codec:"default_cpus"`
 	DefaultMemoryMB int    `codec:"default_memory_mb"`
 	AutoInstall     bool   `codec:"auto_install"`
+	// Registry credentials for pulling private OCI images. The headless hosts
+	// have no OS keyring, so `msb registry login` can't be used; the driver
+	// passes these to CreateSandbox instead (WithRegistryAuth).
+	RegistryUser     string `codec:"registry_user"`
+	RegistryPassword string `codec:"registry_password"`
 }
 
 // TaskConfig is the decoded per-task configuration (taskConfigSpec).
@@ -339,6 +347,12 @@ func (d *Driver) StartTask(cfg *drivers.TaskConfig) (*drivers.TaskHandle, *drive
 	}
 	if len(bindings) > 0 {
 		opts = append(opts, msb.WithPortBindings(bindings...))
+	}
+	if d.config.RegistryUser != "" {
+		opts = append(opts, msb.WithRegistryAuth(msb.RegistryAuth{
+			Username: d.config.RegistryUser,
+			Password: d.config.RegistryPassword,
+		}))
 	}
 
 	d.logger.Info("starting task", "task_id", cfg.ID, "sandbox", name, "image", tc.Image, "cpus", cpus, "memory_mb", mem)
