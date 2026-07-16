@@ -33,9 +33,17 @@ func openTaskLogs(stdoutPath, stderrPath string) (stdoutF, stderrF *os.File) {
 // `nomad alloc logs` works, and the same output is persisted by the runtime so
 // RecoverTask can resume forwarding via streamLogs.
 //
-// When the command exits the VM stays running (warm, for attach); the task is
-// only completed when the VM itself stops (see taskHandle.run).
-func runPrimaryCommand(ctx context.Context, sandboxName string, command []string, stdoutPath, stderrPath string, logger hclog.Logger) {
+// By default, when the command exits the VM stays running (warm, for attach);
+// the task is only completed when the VM itself stops (see taskHandle.run). If
+// stopOnExit is set, the VM is stopped as soon as the command exits and the
+// command's exit code is recorded on the handle so the task completes with it
+// (run-to-completion batch semantics).
+func runPrimaryCommand(ctx context.Context, h *taskHandle, command []string, stopOnExit bool) {
+	sandboxName := h.sandboxName
+	logger := h.logger
+	stdoutPath := h.taskConfig.StdoutPath
+	stderrPath := h.taskConfig.StderrPath
+
 	sbHandle, err := msb.GetSandbox(ctx, sandboxName)
 	if err != nil {
 		logger.Warn("primary command: sandbox lookup failed", "sandbox", sandboxName, "err", err)
@@ -77,9 +85,36 @@ func runPrimaryCommand(ctx context.Context, sandboxName string, command []string
 			if stderrF != nil {
 				_, _ = stderrF.Write(ev.Data)
 			}
-		case msb.ExecEventExited, msb.ExecEventFailed, msb.ExecEventDone:
+		case msb.ExecEventExited:
+			finishPrimary(ctx, h, sbHandle, ev.ExitCode, stopOnExit)
+			return
+		case msb.ExecEventFailed:
+			finishPrimary(ctx, h, sbHandle, 1, stopOnExit)
+			return
+		case msb.ExecEventDone:
+			finishPrimary(ctx, h, sbHandle, 0, stopOnExit)
 			return
 		}
+	}
+}
+
+// finishPrimary handles primary-command termination. Under stop_on_exit it
+// records the command's exit code on the handle and stops the microVM, which
+// unblocks taskHandle.run and completes the task with that code. Without
+// stop_on_exit it is a no-op — the VM stays warm.
+func finishPrimary(ctx context.Context, h *taskHandle, sbHandle *msb.SandboxHandle, exitCode int, stopOnExit bool) {
+	if !stopOnExit {
+		return
+	}
+	code := exitCode
+	h.stateLock.Lock()
+	h.primaryExitCode = &code
+	h.stateLock.Unlock()
+
+	h.logger.Info("stop_on_exit: primary command exited, stopping sandbox",
+		"sandbox", h.sandboxName, "exit_code", exitCode)
+	if err := sbHandle.Stop(ctx); err != nil && !msb.IsKind(err, msb.ErrSandboxNotFound) {
+		h.logger.Warn("stop_on_exit: failed to stop sandbox", "sandbox", h.sandboxName, "err", err)
 	}
 }
 
