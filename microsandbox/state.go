@@ -32,3 +32,15 @@ func (ts *taskStore) Delete(id string) {
 	defer ts.lock.Unlock()
 	delete(ts.store, id)
 }
+
+// SandboxNames returns the set of sandbox names currently tracked, used by the
+// orphan reconciler to tell live tasks apart from reapable sandboxes.
+func (ts *taskStore) SandboxNames() map[string]bool {
+	ts.lock.RLock()
+	defer ts.lock.RUnlock()
+	names := make(map[string]bool, len(ts.store))
+	for _, h := range ts.store {
+		names[h.sandboxName] = true
+	}
+	return names
+}
