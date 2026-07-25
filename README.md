@@ -98,6 +98,10 @@ fingerprints healthy, runs the workload as the primary session with
 `nomad alloc logs` capturing stdout/stderr, `nomad alloc exec` attaches into the
 guest, and stop/destroy tears the VM down cleanly.
 
+Since then: private OCI images are pulled with registry credentials from the
+plugin config (`registry_user` / `registry_password`), so headless hosts with no
+keyring can pull without the `msb registry login` / side-load hack.
+
 Not yet implemented: a true PTY for fully interactive tty sessions (the attach
 path uses streaming exec), snapshot/restore, run-to-completion batch semantics
 (`stop_on_exit`), and orphan-sandbox reconciliation on plugin restart. See the
