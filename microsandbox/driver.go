@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
@@ -25,6 +26,15 @@ const (
 	pluginVersion = "v0.1.0"
 
 	fingerprintPeriod = 30 * time.Second
+
+	// reconcilePeriod is how often the orphan reconciler runs after its initial
+	// pass. orphanGracePeriod doubles as the reconciler's startup delay (giving
+	// Nomad time to call RecoverTask for known tasks) and the minimum age a
+	// sandbox must reach before it can be reaped — so a sandbox a concurrent
+	// StartTask just created, but hasn't yet registered, is never mistaken for
+	// an orphan.
+	reconcilePeriod   = 5 * time.Minute
+	orphanGracePeriod = 2 * time.Minute
 
 	// taskHandleVersion is the version of the persisted TaskState schema. Bump
 	// it if TaskState changes in an incompatible way.
@@ -91,9 +101,18 @@ var (
 		"memory":  hclspec.NewAttr("memory", "number", false), // MiB
 		"workdir": hclspec.NewAttr("workdir", "string", false),
 		// command overrides the image entrypoint, e.g.
-		// command = ["/bin/sh", "-c", "..."]. When the process exits, the
-		// microVM stops and the (batch) task completes with that exit code.
+		// command = ["/bin/sh", "-c", "..."]. By default the VM stays warm after
+		// the command exits (so you can `nomad alloc exec` in); set stop_on_exit
+		// to get run-to-completion batch semantics instead.
 		"command": hclspec.NewAttr("command", "list(string)", false),
+		// stop_on_exit, when true, stops the microVM as soon as the primary
+		// command exits, completing the task with the command's exit code
+		// (run-to-completion batch semantics). Defaults to false — the VM stays
+		// warm until it is stopped externally.
+		"stop_on_exit": hclspec.NewDefault(
+			hclspec.NewAttr("stop_on_exit", "bool", false),
+			hclspec.NewLiteral("false"),
+		),
 		// env: extra environment variables merged on top of Nomad's task env.
 		"env": hclspec.NewAttr("env", "list(map(string))", false),
 		// labels: extra sandbox labels (merged with the nomad.* labels).
@@ -141,15 +160,16 @@ type Config struct {
 
 // TaskConfig is the decoded per-task configuration (taskConfigSpec).
 type TaskConfig struct {
-	Image   string              `codec:"image"`
-	CPUs    int                 `codec:"cpus"`
-	Memory  int                 `codec:"memory"` // MiB
-	Workdir string              `codec:"workdir"`
-	Command []string            `codec:"command"`
-	Env     []map[string]string `codec:"env"`
-	Labels  []map[string]string `codec:"labels"`
-	Ports   []string            `codec:"ports"`
-	Network string              `codec:"network"`
+	Image      string              `codec:"image"`
+	CPUs       int                 `codec:"cpus"`
+	Memory     int                 `codec:"memory"` // MiB
+	Workdir    string              `codec:"workdir"`
+	Command    []string            `codec:"command"`
+	StopOnExit bool                `codec:"stop_on_exit"`
+	Env        []map[string]string `codec:"env"`
+	Labels     []map[string]string `codec:"labels"`
+	Ports      []string            `codec:"ports"`
+	Network    string              `codec:"network"`
 }
 
 // TaskState is persisted in the Nomad client state DB and handed back to
@@ -170,6 +190,10 @@ type Driver struct {
 	ctx            context.Context
 	signalShutdown context.CancelFunc
 	logger         hclog.Logger
+
+	// reconcileOnce guards the orphan-reconciler goroutine so repeated
+	// SetConfig calls don't start more than one.
+	reconcileOnce sync.Once
 }
 
 // NewPlugin returns a new microsandbox driver plugin.
@@ -237,6 +261,14 @@ func (d *Driver) SetConfig(cfg *base.Config) error {
 			d.logger.Info("microsandbox runtime installed")
 		}()
 	}
+
+	// Start the orphan reconciler once. It reaps driver-managed sandboxes that
+	// Nomad no longer tracks (e.g. a task GC'd while the agent was down), which
+	// RecoverTask alone cannot do since it is only called for tasks Nomad still
+	// knows about.
+	d.reconcileOnce.Do(func() {
+		go d.reconcileLoop()
+	})
 	return nil
 }
 
@@ -401,7 +433,7 @@ func (d *Driver) StartTask(cfg *drivers.TaskConfig) (*drivers.TaskHandle, *drive
 	d.tasks.Set(cfg.ID, h)
 	go h.run(d.ctx)
 	if len(tc.Command) > 0 {
-		go runPrimaryCommand(d.ctx, name, tc.Command, cfg.StdoutPath, cfg.StderrPath, d.logger)
+		go runPrimaryCommand(d.ctx, h, tc.Command, tc.StopOnExit)
 	}
 
 	var net *drivers.DriverNetwork
@@ -461,6 +493,61 @@ func (d *Driver) RecoverTask(handle *drivers.TaskHandle) error {
 
 	d.tasks.Set(ts.TaskConfig.ID, h)
 	return nil
+}
+
+// reconcileLoop periodically reaps orphaned sandboxes. The first pass is
+// delayed by orphanGracePeriod so Nomad has finished calling RecoverTask for
+// the tasks it still tracks before anything is treated as an orphan.
+func (d *Driver) reconcileLoop() {
+	timer := time.NewTimer(orphanGracePeriod)
+	defer timer.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-timer.C:
+			d.reconcileOrphans(d.ctx)
+			timer.Reset(reconcilePeriod)
+		}
+	}
+}
+
+// reconcileOrphans lists every driver-managed sandbox and kills+removes any
+// that this plugin no longer tracks and that is older than orphanGracePeriod.
+// A sandbox is "driver-managed" iff it carries our nomad.alloc_id label, so
+// sandboxes created by other tooling are left untouched.
+func (d *Driver) reconcileOrphans(ctx context.Context) {
+	if !msb.IsInstalled() {
+		return
+	}
+	handles, err := msb.ListSandboxes(ctx)
+	if err != nil {
+		d.logger.Warn("orphan reconcile: list sandboxes failed", "err", err)
+		return
+	}
+	tracked := d.tasks.SandboxNames()
+	for _, h := range handles {
+		name := h.Name()
+		if tracked[name] {
+			continue
+		}
+		cfg, err := h.Config()
+		if err != nil || cfg == nil || cfg.Labels[labelAllocID] == "" {
+			continue // not a driver-managed sandbox
+		}
+		// Don't reap a sandbox a concurrent StartTask created but hasn't yet
+		// registered in the task store.
+		if time.Since(h.CreatedAt()) < orphanGracePeriod {
+			continue
+		}
+		d.logger.Info("reaping orphan sandbox", "sandbox", name, "alloc_id", cfg.Labels[labelAllocID])
+		if err := h.Kill(ctx); err != nil && !msb.IsKind(err, msb.ErrSandboxNotFound) {
+			d.logger.Warn("orphan reconcile: kill failed", "sandbox", name, "err", err)
+		}
+		if err := msb.RemoveSandbox(ctx, name); err != nil && !msb.IsKind(err, msb.ErrSandboxNotFound) {
+			d.logger.Warn("orphan reconcile: remove failed", "sandbox", name, "err", err)
+		}
+	}
 }
 
 func (d *Driver) WaitTask(ctx context.Context, taskID string) (<-chan *drivers.ExitResult, error) {

@@ -78,6 +78,7 @@ task "agent" {
     network = "public-only"   # public-only | allow-all | none | non-local
     ports   = ["3000:3000"]   # "hostPort:guestPort", published on 127.0.0.1
     command = ["/bin/sh", "-c", "..."]  # runs as the primary (captured) session
+    stop_on_exit = false      # true ⇒ stop the VM when command exits (batch)
     env     = [{ FOO = "bar" }]
     labels  = [{ team = "agents" }]
     workdir = "/work"
@@ -87,9 +88,12 @@ task "agent" {
 ```
 
 `command` runs as the sandbox's **primary exec session** (not the image
-entrypoint), so its stdout/stderr are captured to `nomad alloc logs`. The VM
-stays **warm** after the command exits, so you can `nomad alloc exec` in and take
-over; the task completes only when the VM is stopped.
+entrypoint), so its stdout/stderr are captured to `nomad alloc logs`. By default
+the VM stays **warm** after the command exits, so you can `nomad alloc exec` in
+and take over; the task completes only when the VM is stopped. Set
+`stop_on_exit = true` for **run-to-completion batch semantics**: the VM is
+stopped as soon as the command exits and the task completes with the command's
+exit code.
 
 ## Status
 
@@ -102,7 +106,11 @@ Since then: private OCI images are pulled with registry credentials from the
 plugin config (`registry_user` / `registry_password`), so headless hosts with no
 keyring can pull without the `msb registry login` / side-load hack.
 
+Run-to-completion batch semantics (`stop_on_exit`) and orphan-sandbox
+reconciliation are implemented: a background reconciler reaps driver-managed
+sandboxes (identified by their `nomad.alloc_id` label) that Nomad no longer
+tracks, after a startup grace period so live tasks are recovered first.
+
 Not yet implemented: a true PTY for fully interactive tty sessions (the attach
-path uses streaming exec), snapshot/restore, run-to-completion batch semantics
-(`stop_on_exit`), and orphan-sandbox reconciliation on plugin restart. See the
-deployment plan in the `deployments` repo.
+path uses streaming exec) and snapshot/restore. See the deployment plan in the
+`deployments` repo.

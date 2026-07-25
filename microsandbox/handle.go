@@ -25,6 +25,12 @@ type taskHandle struct {
 	startedAt   time.Time
 	completedAt time.Time
 	exitResult  *drivers.ExitResult
+
+	// primaryExitCode, when non-nil, is the exit code of the primary command
+	// captured by runPrimaryCommand under stop_on_exit. run() reports it as the
+	// task's exit code instead of the VM's stop result, so batch tasks surface
+	// the workload's real exit status.
+	primaryExitCode *int
 }
 
 func (h *taskHandle) TaskStatus() *drivers.TaskStatus {
@@ -83,7 +89,12 @@ func (h *taskHandle) run(driverCtx context.Context) {
 		h.exitResult.ExitCode = -1
 	default:
 		h.procState = drivers.TaskStateExited
-		if res != nil {
+		switch {
+		case h.primaryExitCode != nil:
+			// stop_on_exit: the VM was stopped because the primary command
+			// exited; report the command's exit code, not the VM stop result.
+			h.exitResult.ExitCode = *h.primaryExitCode
+		case res != nil:
 			if res.ExitCode != nil {
 				h.exitResult.ExitCode = *res.ExitCode
 			}
