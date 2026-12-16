@@ -16,10 +16,6 @@ import (
 // into a running microVM. It bridges Nomad's bidirectional exec stream to the
 // microsandbox streaming-exec session: Nomad stdin -> sandbox stdin, and
 // sandbox stdout/stderr/exit -> Nomad.
-//
-// tty is best-effort: the microsandbox streaming exec is not a PTY (a true PTY
-// needs Sandbox.Attach with a real terminal, which gRPC streaming lacks), so
-// interactive sessions are line-oriented without terminal control sequences.
 func (d *Driver) ExecTaskStreamingRaw(
 	ctx context.Context,
 	taskID string,
@@ -35,17 +31,12 @@ func (d *Driver) ExecTaskStreamingRaw(
 		return drivers.ErrTaskNotFound
 	}
 
-	sbHandle, err := msb.GetSandbox(ctx, handle.sandboxName)
+	sb, err := handle.sandbox(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to look up sandbox %q: %w", handle.sandboxName, err)
+		return err
 	}
-	sb, err := sbHandle.Connect(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to connect to sandbox %q: %w", handle.sandboxName, err)
-	}
-	defer sb.Detach(ctx)
-
-	execHandle, err := sb.ExecStream(ctx, command[0], command[1:], msb.WithExecStdinPipe())
+	defer sb.Close()
+	execHandle, err := sb.ExecStream(ctx, command[0], command[1:], msb.WithExecStdinPipe(), msb.WithExecTTY(tty))
 	if err != nil {
 		return fmt.Errorf("failed to start exec: %w", err)
 	}
@@ -55,10 +46,16 @@ func (d *Driver) ExecTaskStreamingRaw(
 	// request stream ends (io.EOF) or ctx is cancelled.
 	stdin := execHandle.TakeStdin()
 	go func() {
+		if stdin != nil {
+			defer stdin.Close()
+		}
 		for {
 			req, rerr := stream.Recv()
 			if rerr != nil {
 				return // io.EOF on stream completion, or a transport error
+			}
+			if req.TtySize != nil {
+				_ = execHandle.Resize(ctx, uint16(req.TtySize.Height), uint16(req.TtySize.Width))
 			}
 			if req.Stdin == nil || stdin == nil {
 				continue
@@ -69,7 +66,7 @@ func (d *Driver) ExecTaskStreamingRaw(
 				}
 			}
 			if req.Stdin.Close {
-				_ = stdin.Close()
+				return
 			}
 		}
 	}()

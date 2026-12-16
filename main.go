@@ -9,7 +9,7 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/nomad/plugins"
 
-	"github.com/jamescorbett/nomad-driver-microsandbox/microsandbox"
+	"github.com/gurdasnijor/nomad-driver-microsandbox/microsandbox"
 )
 
 func main() {

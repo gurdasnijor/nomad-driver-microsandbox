@@ -1,116 +1,72 @@
-# nomad-driver-microsandbox
+# Microsandbox task driver for Nomad
 
-A [Nomad](https://www.nomadproject.io/) task driver plugin that runs tasks as
-[Microsandbox](https://github.com/microsandbox/microsandbox) microVMs (libkrun)
-instead of containers — each task gets its own Linux kernel and a real VM
-boundary, booting in well under a second.
+This experimental [fork of James Corbett's driver](https://github.com/jamescorbett/nomad-driver-microsandbox) runs one OCI image per KVM microVM. It targets **Nomad 2.1.1** and **Microsandbox 0.8.5** on Linux amd64. Keep existing allocations on their original driver until they finish. This fork changes the persisted task handle and cannot recover version 1 handles.
 
-`driver = "microsandbox"` schedules a hardware-isolated microVM the same way
-`driver = "docker"` schedules a container.
+## What survives a restart
 
-## How it works
+Nomad holds the VM identity and the ID of the [managed guest job](https://github.com/superradcompany/microsandbox/blob/7970ea4c878d51ee42b2b266bcf5702b72135112/sdk/go/core/jobs.go). The driver detaches both. When a plugin or agent restarts, it looks up the same VM, verifies its identity and waits on the same guest job. The guest runs its command directly. No init wrapper or guest-side orchestration API is required.
 
-The driver embeds the microsandbox **Go SDK**, which drives libkrun in-process
-via a runtime `dlopen` of the microsandbox FFI library — there is **no daemon**
-and no separate server. Sandboxes are created **detached** so the microVM
-outlives the plugin process, and their state is persisted on disk under
-`MSB_HOME`. That is what makes recovery work without a daemon: after a Nomad
-agent restart, `RecoverTask` re-attaches to the running sandbox by name
-(`msb.GetSandbox(name)`).
+The application owns its own interactive sessions. Interactive `nomad alloc exec` connections are separate, transient sessions. Replacing an allocation or losing its host ends live processes. Use a Nomad volume for data that needs to survive replacement.
 
-| Nomad lifecycle | Microsandbox SDK |
-|---|---|
-| `StartTask`   | `CreateSandbox(name, WithDetached(), WithLabels{alloc}, WithImage/CPUs/Memory/Env/PortBindings)` → `Detach()` |
-| `RecoverTask` | `GetSandbox(name)` / `ListSandboxesWith(label)` — running ⇒ resume, gone ⇒ exited |
-| `WaitTask`    | monitor goroutine on `GetSandbox(name).WaitUntilStopped()` |
-| `StopTask`    | `GetSandbox(name).Stop(WithStopTimeout)` |
-| `DestroyTask` | `Kill()` + `RemoveSandbox(name)` |
-| `ExecTask`    | `GetSandbox(name).Connect().Exec(...)` — backs `nomad alloc exec` |
-| `TaskStats`   | `GetSandbox(name).Metrics()` |
-| `Fingerprint` | healthy iff `/dev/kvm` present and runtime installed in `MSB_HOME` |
+## Client setup
 
-## Requirements
+Use a dedicated lab client with writable KVM access, a C compiler for the build and Go 1.26.8 or newer. The Nomad dependency uses the Go pseudo-version for [the 2.1.1 release commit](https://github.com/hashicorp/nomad/commit/d0f21042997689c7690421ede8849be694e2ce46). The Go SDK embeds its native library. Provision the matching [0.8.5 runtime and firmware](https://github.com/superradcompany/microsandbox/releases/tag/v0.8.5) separately. Verify the release checksums and the runtime's shared libraries on the target host.
 
-- Linux with **KVM** enabled (`/dev/kvm` readable/writable by the Nomad client).
-- The microsandbox runtime (`msb` + `libkrunfw`) staged under `MSB_HOME`
-  (the deploy role pre-installs it; the driver reports unhealthy until present).
-- Nomad **1.9.x** (pinned in `go.mod`; the driver gRPC contract is stable across
-  1.9–1.11 but the Go structs must match the agent).
-
-## Build
-
-cgo is required (the SDK's dlopen shim), but no Rust toolchain or libkrun is
-needed at build time:
-
-```bash
-make build              # linux/amd64 (default), CGO_ENABLED=1
-make build-native       # host arch (e.g. on the Nomad client during deploy)
-```
-
-## Configure (Nomad client)
-
-Drop the binary in the client `plugin_dir` and enable it:
+Build with `make build-native` on a compatible Linux system. Put `nomad-driver-microsandbox` in the client's plugin directory. Use a persistent, dedicated, client-owned `msb_home` with protected ancestors. The lab used `bin/msb`, `bin/msb-metrics` and `lib/libkrunfw.so.5` under this directory. If paths differ, set `MSB_PATH` and `MSB_LIBKRUNFW_PATH` in the client environment. Check `msb --version` separately because SDK runtime discovery can reuse an existing installation.
 
 ```hcl
 plugin "nomad-driver-microsandbox" {
   config {
-    enabled           = true
-    msb_home          = "/opt/microsandbox"
-    default_cpus      = 1
-    default_memory_mb = 512
+    msb_home     = "/opt/microsandbox"
+    auto_install = false
   }
+}
+
+client {
+  host_network "loopback" {
+    cidr = "127.0.0.1/32"
+  }
+}
+
+telemetry {
+  publish_allocation_metrics = true
 }
 ```
 
-A Nomad client **agent restart** is required to load a new task driver
-(SIGHUP does not). Confirm with `nomad node status -verbose <node>` →
-`driver.microsandbox = healthy`.
+Merge these settings with the client configuration. Include `microsandbox` in any driver allowlist. Restart the lab agent and check `nomad node status -self -verbose`. Configure the service manager to preserve detached VM and log processes across agent restarts. Stopping an entire service cgroup can terminate all three.
 
-## Task config
+## Task contract
 
 ```hcl
-task "agent" {
+task "worker" {
   driver = "microsandbox"
+  user   = "1100:1100"
+
   config {
-    image   = "registry.example/claude-code-sandbox:latest"
-    cpus    = 2          # whole cores; falls back to resources / default
-    memory  = 2048       # MiB; falls back to resources.memory / default
-    network = "public-only"   # public-only | allow-all | none | non-local
-    ports   = ["3000:3000"]   # "hostPort:guestPort", published on 127.0.0.1
-    command = ["/bin/sh", "-c", "..."]  # runs as the primary (captured) session
-    stop_on_exit = false      # true ⇒ stop the VM when command exits (batch)
-    env     = [{ FOO = "bar" }]
-    labels  = [{ team = "agents" }]
-    workdir = "/work"
+    image   = "busybox:1.37.0"
+    command = ["/bin/sh", "-ec", "id"]
+    cpus    = 1
+    memory  = 512
+    network = "none"
   }
-  resources { cpu = 2000; memory = 2048 }
+
+  resources {
+    cpu    = 500
+    memory = 640
+  }
 }
 ```
 
-`command` runs as the sandbox's **primary exec session** (not the image
-entrypoint), so its stdout/stderr are captured to `nomad alloc logs`. By default
-the VM stays **warm** after the command exits, so you can `nomad alloc exec` in
-and take over; the task completes only when the VM is stopped. Set
-`stop_on_exit = true` for **run-to-completion batch semantics**: the VM is
-stopped as soon as the command exits and the task completes with the command's
-exit code.
+- Supply an image and a nonempty command array. Pin production images by digest. The command runs as the configured guest user. Specify both UID and GID when the image lacks a matching account.
+- `stop_on_exit` defaults to true. The task reports the application exit code. Setting it to false leaves the VM available after the application exits. Nomad stop signals the process group, with SIGTERM as the default and forced termination after the grace period.
+- Reserve guest memory plus measured VM overhead in Nomad. The guest `memory` setting is in MiB and defaults to the Nomad reservation. Set `cpus` explicitly for more than one vCPU. The driver reports guest memory usage, host resident memory when available, and CPU percent. Nomad collects these when allocation metrics are enabled.
+- Network presets are `public-only` (default), `non-local` (public and private profiles), `none` and `allow-all`. Ports use `host:guest` TCP pairs on host loopback. Reserve each host port in the group's host network and use `${NOMAD_HOST_PORT_label}`. A proxy must share the node and be able to reach its loopback.
+- Use Nomad group volumes and task `volume_mount` blocks. The driver translates resolved claims to guest bind mounts and honors read-only access. Use clean absolute guest destinations and private propagation. SELinux relabeling and shared propagation are unsupported. Nomad allocation directories, artifacts and secrets are not automatically mounted into the guest.
+- The driver launches two runtime log followers per task, one per stream, using `msb logs --job`. They keep the Nomad log pipes open across plugin restarts and exit with the guest job. Interactive exec output stays separate. A follower killed independently is not automatically replaced.
+- Restrict job submission to trusted operators. These tests cover routine recovery on one node. They do not establish safety for hostile workloads, enforce network policy outside the guest or demonstrate host failover.
 
-## Status
+## Validation
 
-v0.1.0 — verified live on a KVM host (Nomad 1.9.5): boots a libkrun microVM,
-fingerprints healthy, runs the workload as the primary session with
-`nomad alloc logs` capturing stdout/stderr, `nomad alloc exec` attaches into the
-guest, and stop/destroy tears the VM down cleanly.
+Run `go test -race ./...`, `go vet ./...` and the [real VM rehearsal](examples/README.md). The Go tests exercise config conversion. The rehearsal covers the SDK, runtime, task driver, Nomad service checks, placement and storage.
 
-Since then: private OCI images are pulled with registry credentials from the
-plugin config (`registry_user` / `registry_password`), so headless hosts with no
-keyring can pull without the `msb registry login` / side-load hack.
-
-Run-to-completion batch semantics (`stop_on_exit`) and orphan-sandbox
-reconciliation are implemented: a background reconciler reaps driver-managed
-sandboxes (identified by their `nomad.alloc_id` label) that Nomad no longer
-tracks, after a startup grace period so live tasks are recovered first.
-
-Not yet implemented: a true PTY for fully interactive tty sessions (the attach
-path uses streaming exec) and snapshot/restore. See the deployment plan in the
-`deployments` repo.
+The driver cleans up failed launches and destroys VMs by identity. It does not reap VMs based on an empty in-memory task list after a restart. If a client dies before Nomad persists the task handle, compare the `nomad.alloc_id` and `nomad.task_id` labels with Nomad's allocation state before removing any orphan.

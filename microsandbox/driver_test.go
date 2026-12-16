@@ -1,6 +1,7 @@
 package microsandbox
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/hashicorp/nomad/plugins/drivers"
@@ -57,7 +58,7 @@ func TestParsePorts(t *testing.T) {
 }
 
 func TestParsePortsInvalid(t *testing.T) {
-	for _, bad := range []string{"3000", "abc:80", "80:99999", ""} {
+	for _, bad := range []string{"3000", "abc:80", "80:99999", "80:90:1", "9000:9000udp", "0:88", ""} {
 		if _, _, err := parsePorts([]string{bad}); err == nil {
 			t.Fatalf("expected error for %q, got nil", bad)
 		}
@@ -74,17 +75,48 @@ func TestTaskEnvMergeOrder(t *testing.T) {
 }
 
 func TestNetworkConfigPresets(t *testing.T) {
-	cases := map[string]msb.NetworkPolicyPreset{
-		"":            msb.NetworkPolicyPresetPublicOnly,
-		"public-only": msb.NetworkPolicyPresetPublicOnly,
-		"allow-all":   msb.NetworkPolicyPresetAllowAll,
-		"none":        msb.NetworkPolicyPresetNone,
-		"non-local":   msb.NetworkPolicyPresetNonLocal,
-		"bogus":       msb.NetworkPolicyPresetPublicOnly,
-	}
-	for in, want := range cases {
-		if got := networkConfig(in).Policy; got != want {
-			t.Fatalf("networkConfig(%q).Policy = %v, want %v", in, got, want)
+	for name, want := range map[string]*msb.NetworkConfig{
+		"":            msb.NetworkPolicy.FromProfiles(msb.NetworkProfilePublic),
+		"public-only": msb.NetworkPolicy.FromProfiles(msb.NetworkProfilePublic),
+		"allow-all":   msb.NetworkPolicy.AllowAll(),
+		"none":        msb.NetworkPolicy.None(),
+		"non-local":   msb.NetworkPolicy.FromProfiles(msb.NetworkProfilePublic, msb.NetworkProfilePrivate),
+	} {
+		got, err := networkConfig(name)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("network %q: got %+v, %v", name, got, err)
 		}
+	}
+	if _, err := networkConfig("privte"); err == nil {
+		t.Fatal("accepted unknown network")
+	}
+}
+
+func TestVolumeMounts(t *testing.T) {
+	ro := &drivers.MountConfig{TaskPath: "/data", HostPath: "/srv/claim", Readonly: true, PropagationMode: "private"}
+	got, err := volumeMounts([]*drivers.MountConfig{ro})
+	if err != nil || got["/data"].Bind != ro.HostPath || !got["/data"].Readonly {
+		t.Fatalf("lost mount or permission: %+v %v", got, err)
+	}
+	for _, bad := range [][]*drivers.MountConfig{
+		{ro, ro},
+		{{TaskPath: "/data/../etc", HostPath: "/srv/claim"}},
+		{{TaskPath: "/data", HostPath: "relative"}},
+		{{TaskPath: "/", HostPath: "/srv/claim"}},
+		{{TaskPath: "/data", HostPath: "/srv/claim", PropagationMode: "bidirectional"}},
+		{{TaskPath: "/data", HostPath: "/srv/claim", SELinuxLabel: "z"}},
+	} {
+		if _, err := volumeMounts(bad); err == nil {
+			t.Errorf("accepted unsupported mount %+v", bad[0])
+		}
+	}
+}
+
+func TestTaskLabelsReserveNomadIdentity(t *testing.T) {
+	cfg := &drivers.TaskConfig{ID: "task-id", Name: "task", AllocID: "allocation"}
+	tc := &TaskConfig{Labels: []map[string]string{{labelAllocID: "wrong", labelTaskID: "wrong", labelTaskName: "wrong", "app": "worker"}}}
+	got := taskLabels(cfg, tc)
+	if got[labelAllocID] != cfg.AllocID || got[labelTaskName] != cfg.Name || got[labelTaskID] != cfg.ID || got["app"] != "worker" {
+		t.Fatal(got)
 	}
 }

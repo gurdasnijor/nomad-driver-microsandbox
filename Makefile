@@ -1,14 +1,14 @@
 # Build the microsandbox Nomad task driver.
 #
 # cgo MUST be enabled: the microsandbox SDK uses a cgo dlopen shim to load
-# libkrun at runtime. No Rust toolchain or libkrun is needed at BUILD time
-# (the library is downloaded to MSB_HOME on first use), but a C compiler is.
+# the native SDK at runtime. No Rust toolchain or libkrun is needed at BUILD time
+# (the SDK embeds its native library), but a C compiler is.
 
 BINARY  := nomad-driver-microsandbox
 GOOS    ?= linux
 GOARCH  ?= amd64
 
-.PHONY: build vet test clean
+.PHONY: build build-native vet test clean
 
 build:
 	CGO_ENABLED=1 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -o $(BINARY) .
