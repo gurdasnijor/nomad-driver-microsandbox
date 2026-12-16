@@ -25,7 +25,7 @@ import (
 
 const (
 	pluginName    = "microsandbox"
-	pluginVersion = "v0.2.0"
+	pluginVersion = "v0.2.1"
 
 	fingerprintPeriod = 30 * time.Second
 
@@ -87,11 +87,12 @@ var (
 
 	// taskConfigSpec validates a task's `config { ... }` block.
 	taskConfigSpec = hclspec.NewObject(map[string]*hclspec.Spec{
-		"image":   hclspec.NewAttr("image", "string", true),
-		"cpus":    hclspec.NewAttr("cpus", "number", false),
-		"memory":  hclspec.NewAttr("memory", "number", false), // MiB
-		"workdir": hclspec.NewAttr("workdir", "string", false),
-		"command": hclspec.NewAttr("command", "list(string)", true),
+		"image":        hclspec.NewAttr("image", "string", true),
+		"cpus":         hclspec.NewAttr("cpus", "number", false),
+		"memory":       hclspec.NewAttr("memory", "number", false), // MiB
+		"workdir":      hclspec.NewAttr("workdir", "string", false),
+		"command":      hclspec.NewAttr("command", "list(string)", true),
+		"owned_mounts": hclspec.NewAttr("owned_mounts", "list(string)", false),
 		"stop_on_exit": hclspec.NewDefault(
 			hclspec.NewAttr("stop_on_exit", "bool", false),
 			hclspec.NewLiteral("true"),
@@ -143,16 +144,17 @@ type Config struct {
 
 // TaskConfig is the decoded per-task configuration (taskConfigSpec).
 type TaskConfig struct {
-	Image      string              `codec:"image"`
-	CPUs       int                 `codec:"cpus"`
-	Memory     int                 `codec:"memory"` // MiB
-	Workdir    string              `codec:"workdir"`
-	Command    []string            `codec:"command"`
-	StopOnExit bool                `codec:"stop_on_exit"`
-	Env        []map[string]string `codec:"env"`
-	Labels     []map[string]string `codec:"labels"`
-	Ports      []string            `codec:"ports"`
-	Network    string              `codec:"network"`
+	OwnedMounts []string            `codec:"owned_mounts"`
+	Image       string              `codec:"image"`
+	CPUs        int                 `codec:"cpus"`
+	Memory      int                 `codec:"memory"` // MiB
+	Workdir     string              `codec:"workdir"`
+	Command     []string            `codec:"command"`
+	StopOnExit  bool                `codec:"stop_on_exit"`
+	Env         []map[string]string `codec:"env"`
+	Labels      []map[string]string `codec:"labels"`
+	Ports       []string            `codec:"ports"`
+	Network     string              `codec:"network"`
 }
 
 // TaskState survives driver and agent restarts. A VM name alone cannot
@@ -333,7 +335,7 @@ func (d *Driver) StartTask(cfg *drivers.TaskConfig) (*drivers.TaskHandle, *drive
 	if err != nil {
 		return nil, nil, err
 	}
-	mounts, err := volumeMounts(cfg.Mounts)
+	mounts, err := volumeMounts(cfg.Mounts, tc.OwnedMounts, cfg.User)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -782,7 +784,7 @@ func networkConfig(preset string) (*msb.NetworkConfig, error) {
 }
 
 // Only the client can supply host paths through resolved Nomad volume claims.
-func volumeMounts(mounts []*drivers.MountConfig) (map[string]msb.MountConfig, error) {
+func volumeMounts(mounts []*drivers.MountConfig, owned []string, user string) (map[string]msb.MountConfig, error) {
 	out := make(map[string]msb.MountConfig, len(mounts))
 	for _, m := range mounts {
 		if m == nil || !filepath.IsAbs(m.HostPath) || !filepath.IsAbs(m.TaskPath) || filepath.Clean(m.TaskPath) != m.TaskPath || m.TaskPath == "/" {
@@ -795,6 +797,22 @@ func volumeMounts(mounts []*drivers.MountConfig) (map[string]msb.MountConfig, er
 			return nil, fmt.Errorf("duplicate mount destination %q", m.TaskPath)
 		}
 		out[m.TaskPath] = msb.Mount.Bind(m.HostPath, msb.MountOptions{Readonly: m.Readonly})
+	}
+	// Virtiofs presents host-created files as nobody by default. Set an
+	// explicit fallback for selected guest volumes without chowning the host.
+	for _, dest := range owned {
+		mount, ok := out[dest]
+		if !ok {
+			return nil, fmt.Errorf("owned_mounts: %q is not a volume destination", dest)
+		}
+		uid, gid, _ := strings.Cut(user, ":")
+		u, uerr := strconv.ParseUint(uid, 10, 32)
+		g, gerr := strconv.ParseUint(gid, 10, 32)
+		if uerr != nil || gerr != nil {
+			return nil, errors.New("owned_mounts requires a numeric task user in UID:GID form")
+		}
+		mount.Owner = &msb.MountOwner{UID: uint32(u), GID: uint32(g)}
+		out[dest] = mount
 	}
 	return out, nil
 }

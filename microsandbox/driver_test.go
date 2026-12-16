@@ -94,7 +94,7 @@ func TestNetworkConfigPresets(t *testing.T) {
 
 func TestVolumeMounts(t *testing.T) {
 	ro := &drivers.MountConfig{TaskPath: "/data", HostPath: "/srv/claim", Readonly: true, PropagationMode: "private"}
-	got, err := volumeMounts([]*drivers.MountConfig{ro})
+	got, err := volumeMounts([]*drivers.MountConfig{ro}, nil, "")
 	if err != nil || got["/data"].Bind != ro.HostPath || !got["/data"].Readonly {
 		t.Fatalf("lost mount or permission: %+v %v", got, err)
 	}
@@ -106,7 +106,7 @@ func TestVolumeMounts(t *testing.T) {
 		{{TaskPath: "/data", HostPath: "/srv/claim", PropagationMode: "bidirectional"}},
 		{{TaskPath: "/data", HostPath: "/srv/claim", SELinuxLabel: "z"}},
 	} {
-		if _, err := volumeMounts(bad); err == nil {
+		if _, err := volumeMounts(bad, nil, ""); err == nil {
 			t.Errorf("accepted unsupported mount %+v", bad[0])
 		}
 	}
@@ -118,5 +118,21 @@ func TestTaskLabelsReserveNomadIdentity(t *testing.T) {
 	got := taskLabels(cfg, tc)
 	if got[labelAllocID] != cfg.AllocID || got[labelTaskName] != cfg.Name || got[labelTaskID] != cfg.ID || got["app"] != "worker" {
 		t.Fatal(got)
+	}
+}
+
+func TestOwnedMounts(t *testing.T) {
+	mounts := []*drivers.MountConfig{{TaskPath: "/home", HostPath: "/srv/claim"}, {TaskPath: "/shared", HostPath: "/srv/share", Readonly: true}}
+	got, err := volumeMounts(mounts, []string{"/home"}, "1100:1200")
+	if err != nil || got["/home"].Owner == nil || *got["/home"].Owner != (msb.MountOwner{UID: 1100, GID: 1200}) || got["/shared"].Owner != nil {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	for _, user := range []string{"", "1100", "name:100", "100:-1"} {
+		if _, err := volumeMounts(mounts, []string{"/home"}, user); err == nil {
+			t.Errorf("accepted invalid user %q", user)
+		}
+	}
+	if _, err := volumeMounts(mounts, []string{"/missing"}, "1100:1200"); err == nil {
+		t.Error("accepted unclaimed destination")
 	}
 }
