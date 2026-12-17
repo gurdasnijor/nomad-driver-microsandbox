@@ -1,6 +1,8 @@
 package microsandbox
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -134,5 +136,45 @@ func TestOwnedMounts(t *testing.T) {
 	}
 	if _, err := volumeMounts(mounts, []string{"/missing"}, "1100:1200"); err == nil {
 		t.Error("accepted unclaimed destination")
+	}
+}
+
+func TestSharedSubdirs(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "checkout")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(child, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "file"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	mount := msb.Mount.Bind(root, msb.MountOptions{Readonly: true})
+	check := func(name string, uid int, m msb.MountConfig) (msb.MountConfig, error) {
+		dest := "/workspace/" + name
+		mounts := map[string]msb.MountConfig{dest: m}
+		err := shareSubdirs(mounts, uid)
+		return mounts[dest], err
+	}
+	got, err := check("checkout", os.Geteuid(), mount)
+	if err != nil || got.Bind != child || !got.Readonly || got.StatVirtualization != msb.StatVirtualizationOff {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	for _, name := range []string{"link", "file", "missing", "..", "$" + "{NOMAD_META_name}"} {
+		if _, err := check(name, os.Geteuid(), mount); err == nil {
+			t.Errorf("accepted %q", name)
+		}
+	}
+	if _, err := check("checkout", os.Geteuid()+1, mount); err == nil {
+		t.Error("accepted another user's checkout")
+	}
+	mount.Owner = &msb.MountOwner{UID: 1, GID: 1}
+	if _, err := check("checkout", os.Geteuid(), mount); err == nil {
+		t.Error("accepted owner overlay")
+	}
+	if err := shareSubdirs(nil, os.Geteuid()); err == nil {
+		t.Error("accepted empty volume set")
 	}
 }

@@ -66,6 +66,23 @@ task "worker" {
 - The driver launches two runtime log followers per task, one per stream, using `msb logs --job`. They keep the Nomad log pipes open across plugin restarts and exit with the guest job. Interactive exec output stays separate. A follower killed independently is not automatically replaced.
 - Restrict job submission to trusted operators. These tests cover routine recovery on one node. They do not establish safety for hostile workloads, enforce network policy outside the guest or demonstrate host failover.
 
+## Shared workspace directories
+
+Set `shared_subdirs = true` in the task's driver config to expose exactly one existing directory per Nomad volume. For example, given a host claim at `/srv/guests` and a guest destination of `/workspace/sandboxes/abc`, the VM gets `/srv/guests/abc`. The final destination component is the selector. Use a lowercase letter or digit followed by up to 63 lowercase letters, digits, underscores or hyphens. The driver rejects missing paths, files, symlinks, other users' directories and `owned_mounts` overrides.
+
+Use a dedicated non-root Nomad client and a private volume root under trusted administration. Keep the parent and all ancestors protected against renames and symlink substitution for the lifetime of the client. The driver checks the child with lstat before handing a path to Microsandbox. The host provisioner is trusted. A guest has no mount of the parent. Only allow trusted submissions and dispatchers to choose child names. The selector grants access to an existing directory and does not enforce tenant identity or exclusive leases.
+
+This mode disables the guest metadata overlay for the selected directory. Match the VM's workload UID/GID to the driver and workspace owner. A root driver would leave guest-created files owned by root on the host and is refused. Use the following placement constraint to exclude older clients and root drivers.
+
+```hcl
+constraint {
+  attribute = "${attr.driver.microsandbox.shared_subdirs}"
+  value     = "true"
+}
+```
+
+In an isolated Nomad 2.1.1 lab with Microsandbox 0.8.5, UID 1100 on both sides could read, write and rename files, edit Git metadata, make executable files and create a relative symlink. A second guest saw only its own checkout. The first checkout and its agent sessions survived VM replacement. Use trusted workloads. Host programs reading the shared tree may act on guest-authored files.
+
 ## Validation
 
 Run `go test -race ./...`, `go vet ./...` and the [real VM rehearsal](examples/README.md). The Go tests exercise config conversion. The rehearsal covers the SDK, runtime, task driver, Nomad service checks, placement and storage.
