@@ -25,7 +25,7 @@ import (
 
 const (
 	pluginName    = "microsandbox"
-	pluginVersion = "v0.2.1"
+	pluginVersion = "v0.3.0"
 
 	fingerprintPeriod = 30 * time.Second
 
@@ -87,12 +87,15 @@ var (
 
 	// taskConfigSpec validates a task's `config { ... }` block.
 	taskConfigSpec = hclspec.NewObject(map[string]*hclspec.Spec{
-		"image":        hclspec.NewAttr("image", "string", true),
-		"cpus":         hclspec.NewAttr("cpus", "number", false),
-		"memory":       hclspec.NewAttr("memory", "number", false), // MiB
-		"workdir":      hclspec.NewAttr("workdir", "string", false),
-		"command":      hclspec.NewAttr("command", "list(string)", true),
-		"owned_mounts": hclspec.NewAttr("owned_mounts", "list(string)", false),
+		"image":   hclspec.NewAttr("image", "string", true),
+		"cpus":    hclspec.NewAttr("cpus", "number", false),
+		"memory":  hclspec.NewAttr("memory", "number", false), // MiB
+		"workdir": hclspec.NewAttr("workdir", "string", false),
+		"command": hclspec.NewAttr("command", "list(string)", true),
+
+		// Only the child named by the guest destination is shared with the VM.
+		"shared_subdirs": hclspec.NewAttr("shared_subdirs", "bool", false),
+		"owned_mounts":   hclspec.NewAttr("owned_mounts", "list(string)", false),
 		"stop_on_exit": hclspec.NewDefault(
 			hclspec.NewAttr("stop_on_exit", "bool", false),
 			hclspec.NewLiteral("true"),
@@ -155,6 +158,8 @@ type TaskConfig struct {
 	Labels      []map[string]string `codec:"labels"`
 	Ports       []string            `codec:"ports"`
 	Network     string              `codec:"network"`
+
+	SharedSubdirs bool `codec:"shared_subdirs"`
 }
 
 // TaskState survives driver and agent restarts. A VM name alone cannot
@@ -295,6 +300,9 @@ func (d *Driver) buildFingerprint() *drivers.Fingerprint {
 		}
 	}
 
+	if os.Geteuid() != 0 {
+		attrs["driver.microsandbox.shared_subdirs"] = structs.NewBoolAttribute(true)
+	}
 	attrs["driver.microsandbox.sdk_version"] = structs.NewStringAttribute(msb.SDKVersion())
 	if rv, err := msb.RuntimeVersion(); err == nil {
 		attrs["driver.microsandbox.runtime_version"] = structs.NewStringAttribute(rv)
@@ -338,6 +346,14 @@ func (d *Driver) StartTask(cfg *drivers.TaskConfig) (*drivers.TaskHandle, *drive
 	mounts, err := volumeMounts(cfg.Mounts, tc.OwnedMounts, cfg.User)
 	if err != nil {
 		return nil, nil, err
+	}
+	if tc.SharedSubdirs {
+		if os.Geteuid() == 0 {
+			return nil, nil, errors.New("shared_subdirs requires a non-root driver running as the checkout owner")
+		}
+		if err := shareSubdirs(mounts, os.Geteuid()); err != nil {
+			return nil, nil, err
+		}
 	}
 	opts := []msb.SandboxOption{
 		msb.WithImage(tc.Image),
@@ -816,6 +832,37 @@ func volumeMounts(mounts []*drivers.MountConfig, owned []string, user string) (m
 	}
 	return out, nil
 }
+
+// Each mount selects one existing child of its Nomad volume. Only the host
+// provisioner may write the parent. Guests never receive the parent itself.
+func shareSubdirs(mounts map[string]msb.MountConfig, uid int) error {
+	if len(mounts) == 0 {
+		return errors.New("shared_subdirs requires a volume")
+	}
+	for dest, mount := range mounts {
+		if mount.Owner != nil {
+			return fmt.Errorf("shared_subdirs conflicts with owned_mounts for %q", dest)
+		}
+		name := filepath.Base(dest)
+		if !sharedName.MatchString(name) {
+			return fmt.Errorf("invalid shared subdirectory name %q", name)
+		}
+		path := filepath.Join(mount.Bind, name)
+		var st unix.Stat_t
+		if err := unix.Lstat(path, &st); err != nil {
+			return fmt.Errorf("shared subdirectory %q: %w", name, err)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR || int(st.Uid) != uid {
+			return fmt.Errorf("expected a driver-owned directory at %q", path)
+		}
+		mount.Bind = path
+		mount.StatVirtualization = msb.StatVirtualizationOff
+		mounts[dest] = mount
+	}
+	return nil
+}
+
+var sharedName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 func isRunning(status msb.SandboxStatus) bool {
 	return status == msb.SandboxStatusRunning || status == msb.SandboxStatusDraining
