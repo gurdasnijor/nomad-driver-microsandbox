@@ -25,7 +25,7 @@ import (
 
 const (
 	pluginName    = "microsandbox"
-	pluginVersion = "v0.3.0"
+	pluginVersion = "v0.3.1"
 
 	fingerprintPeriod = 30 * time.Second
 
@@ -93,6 +93,10 @@ var (
 		"workdir": hclspec.NewAttr("workdir", "string", false),
 		"command": hclspec.NewAttr("command", "list(string)", true),
 
+		"registry_user":     hclspec.NewAttr("registry_user", "string", false),
+		"registry_password": hclspec.NewAttr("registry_password", "string", false),
+		"host_tcp_ports":    hclspec.NewAttr("host_tcp_ports", "list(number)", false),
+
 		// Only the child named by the guest destination is shared with the VM.
 		"shared_subdirs": hclspec.NewAttr("shared_subdirs", "bool", false),
 		"owned_mounts":   hclspec.NewAttr("owned_mounts", "list(string)", false),
@@ -159,7 +163,10 @@ type TaskConfig struct {
 	Ports       []string            `codec:"ports"`
 	Network     string              `codec:"network"`
 
-	SharedSubdirs bool `codec:"shared_subdirs"`
+	RegistryUser     string `codec:"registry_user"`
+	RegistryPassword string `codec:"registry_password"`
+	HostTCPPorts     []int  `codec:"host_tcp_ports"`
+	SharedSubdirs    bool   `codec:"shared_subdirs"`
 }
 
 // TaskState survives driver and agent restarts. A VM name alone cannot
@@ -339,7 +346,7 @@ func (d *Driver) StartTask(cfg *drivers.TaskConfig) (*drivers.TaskHandle, *drive
 	if tc.CPUs < 0 || tc.Memory < 0 || cpus < 1 || cpus > 255 || mem < 1 || uint64(mem) > 1<<32-1 {
 		return nil, nil, fmt.Errorf("invalid sandbox resources: %d CPUs, %d MiB", cpus, mem)
 	}
-	network, err := networkConfig(tc.Network)
+	network, err := networkConfig(tc.Network, tc.HostTCPPorts...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -378,11 +385,15 @@ func (d *Driver) StartTask(cfg *drivers.TaskConfig) (*drivers.TaskHandle, *drive
 	if len(bindings) > 0 {
 		opts = append(opts, msb.WithPortBindings(bindings...))
 	}
-	if d.config.RegistryUser != "" {
-		opts = append(opts, msb.WithRegistryAuth(msb.RegistryAuth{
-			Username: d.config.RegistryUser,
-			Password: d.config.RegistryPassword,
-		}))
+	user, password := d.config.RegistryUser, d.config.RegistryPassword
+	if tc.RegistryUser != "" || tc.RegistryPassword != "" {
+		if tc.RegistryUser == "" || tc.RegistryPassword == "" {
+			return nil, nil, errors.New("task registry credentials require both registry_user and registry_password")
+		}
+		user, password = tc.RegistryUser, tc.RegistryPassword
+	}
+	if user != "" {
+		opts = append(opts, msb.WithRegistryAuth(msb.RegistryAuth{Username: user, Password: password}))
 	}
 
 	d.logger.Info("starting task", "task_id", cfg.ID, "sandbox", name, "image", tc.Image, "cpus", cpus, "memory_mb", mem)
@@ -784,10 +795,20 @@ func parsePort(s string) (uint16, error) {
 }
 
 // networkConfig maps the task's network preset string to an SDK NetworkConfig.
-func networkConfig(preset string) (*msb.NetworkConfig, error) {
+func networkConfig(preset string, ports ...int) (*msb.NetworkConfig, error) {
+	if len(ports) > 0 && preset != "public-only" && preset != "" {
+		return nil, errors.New("host_tcp_ports requires public-only networking")
+	}
 	switch strings.ToLower(strings.TrimSpace(preset)) {
 	case "", "public-only":
-		return msb.NetworkPolicy.FromProfiles(msb.NetworkProfilePublic), nil
+		policy := msb.NetworkPolicy.FromProfiles(msb.NetworkProfilePublic)
+		for _, port := range ports {
+			if port < 1 || port > 65535 {
+				return nil, fmt.Errorf("invalid host TCP port %d", port)
+			}
+			policy.Rules = append(policy.Rules, msb.PolicyRule{Action: msb.PolicyActionAllow, Direction: msb.PolicyDirectionEgress, Destination: "host", Protocol: msb.PolicyProtocolTCP, Port: strconv.Itoa(port)})
+		}
+		return policy, nil
 	case "allow-all":
 		return msb.NetworkPolicy.AllowAll(), nil
 	case "none":

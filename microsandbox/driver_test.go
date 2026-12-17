@@ -178,3 +178,23 @@ func TestSharedSubdirs(t *testing.T) {
 		t.Error("accepted empty volume set")
 	}
 }
+
+func TestHostTCPPorts(t *testing.T) {
+	got, err := networkConfig("public-only", 8935)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := msb.NetworkPolicy.FromProfiles(msb.NetworkProfilePublic)
+	want.Rules = append(want.Rules, msb.PolicyRule{Action: msb.PolicyActionAllow, Direction: msb.PolicyDirectionEgress, Destination: "host", Protocol: msb.PolicyProtocolTCP, Port: "8935"})
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected policy %+v", got)
+	}
+	for _, p := range []int{0, -1, 65536} {
+		if _, err := networkConfig("", p); err == nil {
+			t.Fatalf("accepted port %d", p)
+		}
+	}
+	if _, err := networkConfig("none", 8935); err == nil {
+		t.Fatal("opened host access with network disabled")
+	}
+}
